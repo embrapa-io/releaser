@@ -195,19 +195,33 @@ if (!empty ($info->deploy))
 // que quem administra o servidor autoriza (ou depois, editando o arquivo). O compose vem do GitLab, na mesma
 // referência das variáveis; a conferência é só do texto, para decidir se pergunta: quem decide é a validação.
 
-$mounts = NULL;
+$compose = NULL;
 
 try
 {
 	$repository = GitLab::singleton ()->reposSearch ($project .'/'. $app);
 
 	if (sizeof ($repository) && $ref !== '?')
-		$mounts = DockerCompose::mentionsSocket ((string) GitLab::singleton ()->getFile ($repository [0]['id'], 'docker-compose.yaml', $ref));
+		foreach ([ 'docker-compose.yaml', 'docker-compose.yml' ] as $candidate)
+		{
+			try
+			{
+				$compose = (string) GitLab::singleton ()->getFile ($repository [0]['id'], $candidate, $ref);
+
+				break;
+			}
+			catch (Exception $e)
+			{
+				$compose = NULL;
+			}
+		}
 }
 catch (Exception $e)
 {
-	$mounts = NULL;
+	$compose = NULL;
 }
+
+$mounts = $compose === NULL ? NULL : DockerCompose::mentionsSocket ($compose);
 
 $socket = FALSE;
 
@@ -247,8 +261,11 @@ foreach (glob ($dir . DIRECTORY_SEPARATOR .'*.json') ?: [] as $other)
 
 	if (!is_object ($o) || !isset ($o->env) || !is_object ($o->env)) continue;
 
-	foreach ($o->env as $value)
-		if (preg_match ('/^\d{4,5}$/', (string) $value) && (int) $value >= 1024 && (int) $value <= 65535) $usedPorts [(int) $value] = basename ($other);
+	// abaixo de 1024 (a 80 e a 443 de um proxy reverso com as portas em variáveis, HTTP_PORT=80) só conta o valor de
+	// variável com PORT no nome: um número pequeno qualquer (dias de retenção, qualidade de imagem) não é porta
+	foreach ($o->env as $key => $value)
+		if (preg_match ('/^\d{2,5}$/', (string) $value) && (int) $value <= 65535 && ((int) $value >= 1024 || stripos ((string) $key, 'PORT') !== FALSE))
+			$usedPorts [(int) $value] = basename ($other);
 }
 
 // portas em uso no host: netstat num contêiner auxiliar da própria imagem do Releaser, na rede do host
@@ -267,6 +284,23 @@ if ($return === 0)
 	foreach ($listening as $line)
 		if (preg_match_all ('/:(\d{2,5})\s/', $line, $m))
 			foreach ($m [1] as $port) $usedPorts [(int) $port] = 'in use on host';
+
+// Portas do servidor escritas no compose, sem variável: o proxy reverso ('80:80' e '443:443' no Caddy e no Nginx Proxy
+// Manager). Não há o que perguntar, mas o conflito aparece aqui, e não só no deploy. Sem ler o compose, nada é dito.
+$fixed = $compose === NULL ? NULL : DockerCompose::fixedPorts ($compose, $stage);
+
+if (is_array ($fixed) && sizeof ($fixed))
+{
+	echo "INFO > This app publishes fixed ports on this server (written in its docker-compose file, not PORT variables): ". implode (', ', $fixed) .". \n";
+
+	foreach ($fixed as $port)
+		if (array_key_exists ($port, $usedPorts))
+			echo "WARNING > Port ". $port ." is already taken on this server (". $usedPorts [$port] ."): the deploy of this build will fail until it is free. \n";
+
+	// as variáveis PORT desta mesma app não recebem uma porta que o compose dela já ocupa
+	foreach ($fixed as $port)
+		if (!array_key_exists ($port, $usedPorts)) $usedPorts [$port] = $build;
+}
 
 $hasPort = FALSE;
 
@@ -302,7 +336,8 @@ foreach ($variables as $v)
 
 			$usedPorts [(int) $value] = $build;
 
-			$nextPort = (int) $value + 1;
+			// porta baixa digitada (a 80 e a 443 de um proxy com as portas em variáveis) não puxa as demais para junto dela
+			if ((int) $value >= 1024) $nextPort = (int) $value + 1;
 
 			break;
 

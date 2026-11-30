@@ -666,6 +666,102 @@ class DockerCompose extends Orchestrator
     }
 
     /*
+     * Portas que um docker-compose.yaml publica no servidor, lidas do TEXTO do arquivo (o do GitLab, sem interpolar) para
+     * o 'io install': lista de [ 'service', 'published', 'variable', 'target', 'protocol' ], em que 'published' é o número
+     * da porta do servidor ou, com 'variable' TRUE, o nome da variável que a define ('${HTTP_PORT}:80'). Ficam de fora a
+     * entrada que não diz a porta do servidor (só a do contêiner), as faixas ('8000-8010:8000-8010') e, com $stage, os
+     * serviços de perfil que não sobe nele (os CLI, os de desenvolvimento). NULL quando o texto não é um compose legível.
+     *
+     * O callback do tipo inteiro devolve o texto como veio: no YAML 1.1, '8022:22' sem aspas é um inteiro em base 60.
+     */
+    static public function publishedPorts ($yaml, $stage = NULL)
+    {
+        if (!function_exists ('yaml_parse')) return NULL;
+
+        // O helper/error.php transforma o warning do yaml em exceção.
+        try { $config = @yaml_parse ((string) $yaml, 0, $trash, [ 'tag:yaml.org,2002:int' => function ($value) { return (string) $value; } ]); }
+        catch (Throwable $e) { $config = FALSE; }
+
+        if (!is_array ($config) || !isset ($config ['services']) || !is_array ($config ['services'])) return NULL;
+
+        $variable = function ($text)
+        {
+            return preg_match ('/^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-+?][^}]*)?\}$|^\$([A-Za-z_][A-Za-z0-9_]*)$/', $text, $m) ? ($m [1] !== '' ? $m [1] : $m [2]) : NULL;
+        };
+
+        $ports = [];
+
+        foreach ($config ['services'] as $name => $service)
+        {
+            if (!is_array ($service) || !isset ($service ['ports']) || !is_array ($service ['ports'])) continue;
+
+            if ($stage !== NULL && isset ($service ['profiles']) && is_array ($service ['profiles']) && sizeof ($service ['profiles']) && !in_array ($stage, $service ['profiles'])) continue;
+
+            foreach ($service ['ports'] as $entry)
+            {
+                $published = $target = NULL;
+
+                $protocol = 'tcp';
+
+                if (is_array ($entry))
+                {
+                    if (!isset ($entry ['published'], $entry ['target']) || !is_scalar ($entry ['published']) || !is_scalar ($entry ['target'])) continue;
+
+                    $published = trim ((string) $entry ['published']);
+                    $target = trim ((string) $entry ['target']);
+
+                    if (isset ($entry ['protocol']) && is_string ($entry ['protocol'])) $protocol = strtolower (trim ($entry ['protocol']));
+                }
+                elseif (is_scalar ($entry))
+                {
+                    // [IP do servidor:]porta do servidor:porta do contêiner[/protocolo]
+                    if (!preg_match ('#^(?:(?:\[[^\]]+\]|[0-9.]+|\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*):)?(\d+|\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*):(\d+)(?:/([A-Za-z]+))?$#', trim ((string) $entry), $m)) continue;
+
+                    $published = $m [1];
+                    $target = $m [2];
+
+                    if (isset ($m [3]) && $m [3] !== '') $protocol = strtolower ($m [3]);
+                }
+
+                if ($published === NULL || !preg_match ('/^\d+$/', $target)) continue;
+
+                $isVariable = !preg_match ('/^\d+$/', $published);
+
+                if ($isVariable && ($published = $variable ($published)) === NULL) continue;
+
+                $ports [] = [ 'service' => (string) $name, 'published' => $isVariable ? $published : (int) $published, 'variable' => $isVariable, 'target' => (int) $target, 'protocol' => $protocol ];
+            }
+        }
+
+        return $ports;
+    }
+
+    /*
+     * Portas do servidor ESCRITAS no compose, sem variável ('80:80'), em ordem e sem repetir (a 443/tcp e a 443/udp são
+     * uma só), lidas como em publishedPorts. É o caso do proxy reverso do servidor (os boilerplates 'caddy' e
+     * 'nginx-proxy-manager'): ele precisa da 80 e da 443 para atender os domínios e emitir os certificados, e por isso
+     * elas não são variáveis PORT, que o 'io install' põe na faixa alta e a plataforma sorteia nos clusters. Não há o que
+     * perguntar: o 'io install' as mostra e avisa quando já estão ocupadas. NULL quando o texto não é um compose legível.
+     */
+    static public function fixedPorts ($yaml, $stage = NULL)
+    {
+        $ports = self::publishedPorts ($yaml, $stage);
+
+        if ($ports === NULL) return NULL;
+
+        $fixed = [];
+
+        foreach ($ports as $port)
+            if (!$port ['variable']) $fixed [$port ['published']] = TRUE;
+
+        $fixed = array_keys ($fixed);
+
+        sort ($fixed);
+
+        return $fixed;
+    }
+
+    /*
      * Volumes externos do compose (os da aplicação, pelo .env.io, e os dos serviços CLI, pelo .env.sh: o
      * 'docker-compose config' omite volume que nenhum serviço ativo usa) que não existem no servidor. Roda na pasta do
      * clone; falha ao interpretar o compose não acusa nada (a validação já tratou).

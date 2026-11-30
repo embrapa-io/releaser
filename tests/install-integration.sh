@@ -10,6 +10,11 @@
 # pela mesma leitura do arquivo da build que o deploy usa) recusa a build sem autorização, aceita a autorizada e passa a
 # aceitar a primeira depois de o arquivo dela ser editado.
 #
+# Portas (seção 10): app com portas do servidor escritas no compose (o proxy reverso: '80:80' e '443:443' no Caddy e no
+# Nginx Proxy Manager, cujo compose é docker-compose.yml) não tem o que perguntar: o 'io install' as mostra, avisa quando
+# já estão tomadas (em uso no servidor ou no arquivo de outra build, como o HTTP_PORT=80 de um fork antigo do NPM) e não
+# as entrega às variáveis PORT da própria app. Variável PORT segue sempre na faixa alta.
+#
 #   tests/install-integration.sh
 set -euo pipefail
 
@@ -47,10 +52,27 @@ from urllib.parse import urlparse, parse_qs, unquote
 
 def repo(path):
     app = path.split('/')[-1]
-    return 1 if path.startswith('demo/panel') else 2 if path.startswith('demo/web') else None
+    for prefix, number in (('demo/panel', 1), ('demo/web', 2), ('demo/npm', 3), ('demo/caddy', 4), ('demo/site', 5), ('demo/old', 6), ('demo/mix', 7)):
+        if path.startswith(prefix): return number
+    return None
 COMPOSE = {
     1: "services:\n  panel:\n    image: busybox\n    volumes:\n      - data:/data\n      - /var/run/docker.sock:/var/run/docker.sock\nvolumes:\n  data: { external: true, name: x }\n",
     2: "services:\n  web:\n    image: busybox\n    volumes:\n      - data:/data\nvolumes:\n  data: { external: true, name: x }\n",
+    3: "services:\n  proxy:\n    image: busybox\n    ports:\n      - 80:80\n      - 443:443\n      - ${ADMIN_PORT}:81\n  backup:\n    image: busybox\n    profiles:\n      - cli\n",
+    4: "services:\n  caddy:\n    image: busybox\n    ports:\n      - 80:80\n      - 443:443\n      - 443:443/udp\n",
+    5: "services:\n  site:\n    image: busybox\n    ports:\n      - ${PORT}:80\n",
+    6: "services:\n  proxy:\n    image: busybox\n    ports:\n      - ${HTTP_PORT}:80\n      - ${HTTPS_PORT}:443\n      - ${ADMIN_PORT}:81\n",
+    7: "services:\n  mix:\n    image: busybox\n    ports:\n      - 49152:80\n      - ${PORT}:81\n",
+}
+# o compose do repositório 3 só existe como docker-compose.yml (como no boilerplate nginx-proxy-manager)
+YML = {3}
+SECRET = [{'name': 'ADMIN_PASSWORD', 'type': 'PASSWORD'}]
+VARIABLES = {
+    3: [{'name': 'ADMIN_PORT', 'type': 'PORT'}] + SECRET,
+    4: [{'name': 'ACME_EMAIL', 'type': 'TEXT', 'value': 'ti@example.com'}],
+    5: [{'name': 'PORT', 'type': 'PORT'}] + SECRET,
+    6: [{'name': 'HTTP_PORT', 'type': 'PORT'}, {'name': 'HTTPS_PORT', 'type': 'PORT'}, {'name': 'ADMIN_PORT', 'type': 'PORT'}] + SECRET,
+    7: [{'name': 'PORT', 'type': 'PORT'}] + SECRET,
 }
 
 class H(BaseHTTPRequestHandler):
@@ -66,13 +88,13 @@ class H(BaseHTTPRequestHandler):
         m = re.match(r'^/releaser/build/([^/]+)/([^/]+)/([^/]+)$', path)
         if m:
             return self.reply({'team': [{'email': 'dev@example.com'}], 'sentry': {'dsn': 'https://' + 'a' * 32 + '@bug.embrapa.io/1'}, 'matomo': {'id': 7, 'token': 't'},
-                               'settings': {'ref': '1.26.11-alpha.1', 'variables': [{'name': 'ADMIN_PASSWORD', 'type': 'PASSWORD'}]}})
+                               'settings': {'ref': '1.26.11-alpha.1', 'variables': VARIABLES.get(repo(m.group(1) + '/' + m.group(2)), SECRET)}})
         if path == '/api/v4/groups/demo': return self.reply({'id': 9, 'path': 'demo', 'name': 'demo'})
         if path == '/api/v4/projects':
             wanted = (query.get('search') or [''])[0]
             return self.reply([{'id': repo(wanted), 'path': wanted.split('/')[1], 'path_with_namespace': wanted}] if repo(wanted) else [])
-        m = re.match(r'^/api/v4/projects/(\d+)/repository/files/docker-compose\.yaml/raw$', path)
-        if m and int(m.group(1)) in COMPOSE and (query.get('ref') or [''])[0] == '1.26.11-alpha.1':
+        m = re.match(r'^/api/v4/projects/(\d+)/repository/files/docker-compose\.(yaml|yml)/raw$', path)
+        if m and int(m.group(1)) in COMPOSE and (int(m.group(1)) in YML) == (m.group(2) == 'yml') and (query.get('ref') or [''])[0] == '1.26.11-alpha.1':
             return self.send(200, COMPOSE[int(m.group(1))].encode(), 'text/plain')
         self.reply({'message': '404 Not Found'}, 404)
 
@@ -200,6 +222,49 @@ grep -q "WARNING > Service 'panel' mounts the Docker socket (/var/run/docker.soc
 docker run --rm -v "$FIX/data":/data python:3-alpine python -c 'import json; f = "/data/builds/demo_panel_alpha.json"; d = json.load(open(f)); d["allow"] = {"socket": True}; json.dump(d, open(f, "w"), indent=4)'
 io validate $P/panel@alpha < /dev/null
 grep -q 'authorized for this build' "$FIX/out" && grep -q "Build '$P/panel@alpha' is VALID" "$FIX/out"; check 'depois de pôr allow.socket = true no arquivo: io validate passa' $?
+
+# 10. portas escritas no compose (o proxy reverso) e variáveis PORT
+# valor de uma variável no arquivo da build
+envof () { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["env"].get(sys.argv[2], "missing"))' "$(file "$1" "$2")" "$3" 2> /dev/null || echo 'no file'; }
+high () { [ "$1" -ge 49152 ] 2> /dev/null; }
+FIXED='INFO > This app publishes fixed ports on this server (written in its docker-compose file, not PORT variables):'
+
+# Atenção: o valor que vai no rótulo é lido ANTES do teste. Um $(…) na linha do 'check' zera o $? que ela recebe.
+
+# a porta escrita no compose não vai para uma variável PORT da mesma app (é a primeira PORT pedida neste servidor)
+io install $P/mix@alpha --yes < /dev/null
+v=$(envof mix alpha PORT)
+grep -q "$FIXED 49152\\." "$FIX/out" && high "$v" && [ "$v" != '49152' ]; check "porta alta escrita no compose: mostrada, e a variável PORT da app recebe outra ($v)" $?
+
+io install $P/caddy@alpha --yes < /dev/null
+grep -q "$FIXED 80, 443\\." "$FIX/out" && ! grep -q 'already taken' "$FIX/out" && grep -q "SUCCESS > Build '$P/caddy@alpha' configured" "$FIX/out"; check 'Caddy, com a 80 e a 443 livres: mostradas, sem aviso' $?
+
+io install $P/npm@release --yes < /dev/null
+grep -q "$FIXED 80, 443\\." "$FIX/out" && ! grep -q 'already taken' "$FIX/out"; check 'Nginx Proxy Manager, com a 80 e a 443 livres: mostradas, sem aviso' $?
+v=$(envof npm release ADMIN_PORT); w="$(envof npm release HTTP_PORT)/$(envof npm release HTTPS_PORT)"
+high "$v" && [ "$w" = 'missing/missing' ]; check "Nginx Proxy Manager: só a porta do painel é variável, na faixa alta ($v)" $?
+! grep -q 'Unable to read the docker-compose.yaml' "$FIX/out"; check 'compose em docker-compose.yml: lido (sem o aviso de compose ilegível)' $?
+
+# fork antigo do NPM, com as três portas em variáveis: nada muda (próxima porta livre); quem instala digita a 80 e a 443,
+# e a porta do painel continua na faixa alta (antes da 1.26.11-12, a 443 digitada puxava a seguinte para a 444)
+printf '\n\n80\n443\n\n' | io install $P/old@release
+grep -q 'HTTP_PORT (PORT, next free) \[4915' "$FIX/out" && ! grep -q 'fixed ports' "$FIX/out"; check 'proxy com as portas em variáveis: pergunta com a próxima porta livre, como antes' $?
+v=$(envof old release ADMIN_PORT); w="$(envof old release HTTP_PORT)/$(envof old release HTTPS_PORT)"
+[ "$w" = '80/443' ] && high "$v"; check "proxy com as portas em variáveis: a 80 e a 443 digitadas valem ($w); o painel segue na faixa alta ($v)" $?
+
+# porta alta digitada continua movendo a faixa das seguintes: 50000, depois 50001 e 50002
+printf '\n\n50000\n\n\n' | io install $P/old-high@release
+w="$(envof old-high release HTTP_PORT)/$(envof old-high release HTTPS_PORT)/$(envof old-high release ADMIN_PORT)"
+[ "$w" = '50000/50001/50002' ]; check "porta alta digitada: as seguintes continuam a partir dela ($w)" $?
+
+# a 80 e a 443 agora estão no arquivo de outra build (HTTP_PORT e HTTPS_PORT do fork antigo)
+io install $P/caddy@release --yes < /dev/null
+grep -q "WARNING > Port 80 is already taken on this server (${P}_old_release.json): the deploy of this build will fail until it is free" "$FIX/out" && grep -q "WARNING > Port 443 is already taken on this server (${P}_old_release.json): the deploy of this build will fail" "$FIX/out"; check 'portas escritas no compose, já tomadas por outra build: avisa que o deploy vai falhar' $?
+[ -e "$(file caddy release)" ]; check 'portas escritas no compose, já tomadas: a build é configurada mesmo assim' $?
+
+io install $P/site@release --yes < /dev/null
+v=$(envof site release PORT)
+high "$v" && ! grep -q 'fixed ports' "$FIX/out" && ! grep -q 'already taken' "$FIX/out"; check "app comum (\${PORT}:80): porta na faixa alta, sem aviso ($v)" $?
 
 echo
 [ $fail -eq 0 ] && echo "TUDO OK" || echo "$fail falha(s)"

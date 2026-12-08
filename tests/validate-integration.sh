@@ -214,6 +214,17 @@ grep -q '^DEPLOYED' "$FIX/out"; check 'deploy em build autorizada: concluído' $
 ID=$(docker ps -q --filter "label=com.docker.compose.project=$NS" --filter "label=com.docker.compose.service=panel" --filter status=running)
 [ -n "$ID" ] && docker inspect -f '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}' "$ID" | grep -q '/var/run/docker.sock:/var/run/docker.sock'; check 'o serviço está no ar com o socket montado' $?
 
+# 7. deploy que falha no 'up': o motivo tem de sair na saída PADRÃO. No daemon, a saída de erro do job é descartada e
+# só a padrão vira o e-mail de RELEASE ERROR; o Compose escreve o erro na saída de erro. A imagem abaixo fica num
+# registro que não existe (.invalid nunca resolve), então o 'up' falha logo, antes de tocar nos contêineres.
+compose broken '      - data:/data' '' '' '  ghost:
+    image: releaser-test.invalid/ghost:0
+    networks: [ stack ]'
+
+docker run --rm -v "$FIX":/fix -v /var/run/docker.sock:/var/run/docker.sock "$IMAGE" php /fix/validate.php /fix/broken "$NS" "$EMPTY" deploy > "$FIX/out" 2> /dev/null || true
+grep -q '^EXCEPTION: Error when building containers with Docker Compose' "$FIX/out"; check 'deploy com imagem que não existe: falha no up' $?
+grep -q 'releaser-test.invalid' <(grep -v '^COMMAND\|^services\|image:' "$FIX/out"); check 'o erro do Compose sai na saída padrão (vai no e-mail do daemon)' $?
+
 echo
 [ $fail -eq 0 ] && echo "TUDO OK" || echo "$fail falha(s)"
 exit $fail

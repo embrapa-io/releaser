@@ -103,9 +103,13 @@ class DockerCompose extends Orchestrator
 
         echo "INFO > Building application with Docker Compose... \n";
 
-        echo 'COMMAND > set -e && '. self::env ('.env.io') .' '. self::DOCKER_COMPOSE .' up --force-recreate --build --no-start && exit $?'."\n";
+        echo 'COMMAND > '. self::env ('.env.io') .' '. self::DOCKER_COMPOSE .' up --force-recreate --build --no-start'."\n";
 
-        passthru ('set -e && '. self::env ('.env.io') .' '. self::DOCKER_COMPOSE .' up --force-recreate --build --no-start && exit $? 2>&1', $return);
+        // O 2>&1 fica no docker-compose (e não depois dele): é na saída de erro que o Compose escreve o que fez com cada
+        // contêiner e o motivo de uma falha. No daemon, a saída de erro do job é descartada e só a saída padrão vira o e-mail;
+        // até a 1.26.11-12 o redirecionamento estava num 'exit $?' no fim da linha, e o e-mail de RELEASE ERROR chegava sem o
+        // erro (log.embrapa.io, 08/12/2026).
+        passthru (self::env ('.env.io') .' '. self::DOCKER_COMPOSE .' up --force-recreate --build --no-start 2>&1', $return);
 
         if ($return !== 0)
             throw new Exception ('Error when building containers with Docker Compose');

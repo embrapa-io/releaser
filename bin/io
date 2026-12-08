@@ -503,6 +503,20 @@ cloud_setup_scope() {
   fi
 }
 
+# Nome a sugerir na pergunta "Server name" do assistente: o hostname do servidor, quando ele já é o nome completo
+# (com domínio, como s3.agro.rocks). O hostname daqui de dentro é o ID do contêiner; o do servidor vem do Docker dele
+# (`docker info`), pelo socket que o Releaser já usa. Sem resposta em 5 s, sem socket ou com nome curto (sem domínio),
+# não imprime nada e a pergunta fica sem sugestão.
+server_default() {
+  local name
+
+  name=$(timeout 5 docker info --format '{{.Name}}' 2> /dev/null | head -1 | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+
+  [[ $name =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] && echo "$name"
+
+  return 0
+}
+
 # Cabeçalho, igual ao do menu (class/Menu.php).
 banner() {
   echo ""
@@ -541,6 +555,9 @@ if [ ! -d "/data" ]; then
 fi
 
 if [ ! -f "/data/.env" ]; then
+  # o hostname do servidor, se já for o nome completo: Enter o aceita
+  server_hint=$(server_default)
+
   while
     echo ""
 
@@ -549,7 +566,11 @@ if [ ! -f "/data/.env" ]; then
 
     echo ""
 
-    ask_value server "Server name" "(e.g., foo.example.com)" "" '^[a-z0-9.-]+$'
+    if [ -n "$server_hint" ]; then
+      ask_value server "Server name" "[$server_hint]" "$server_hint" '^[a-z0-9.-]+$'
+    else
+      ask_value server "Server name" "(e.g., foo.example.com)" "" '^[a-z0-9.-]+$'
+    fi
 
     echo ""
 
@@ -583,7 +604,7 @@ if [ ! -f "/data/.env" ]; then
     ask_value smtp_host "SMTP host" "(e.g., smtp.gmail.com)" "" '^[a-z0-9.-]+$'
     ask_value smtp_port "SMTP port" "(e.g., 587)" "" '^[0-9]+$'
     ask_yes_no smtp_secure "SMTP secure" n
-    ask_value smtp_from "SMTP from" "(e.g., no-reply@embrapa.br)" "" '^[a-zA-Z0-9,@._+-]+$'
+    ask_value smtp_from "SMTP from" "[no-reply@embrapa.br]" "no-reply@embrapa.br" '^[a-zA-Z0-9,@._+-]+$'
     ask_value smtp_user "SMTP user" "(e.g., you@gmail.com)" "" '^[[:graph:]]+$' optional
 
     # sem usuário, o envio é sem autenticação (relay da rede) e a senha não se aplica
